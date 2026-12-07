@@ -1,0 +1,6 @@
+.ss-cache/
+.direnv/
+.vscode/settings.json
+result
+*.pdf
+*.html
