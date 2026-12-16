@@ -1,5 +1,5 @@
 {
-  description = "Nix flake wrapper and reusable template for ss slides (CLI, LaTeX, and VS Code integration)";
+  description = "Nix flake wrapper and M3E theme for ss slides";
 
   inputs = {
     # Pin to a tagged release so the CLI/LSP protocol matches the Marketplace VS Code extension.
@@ -9,9 +9,9 @@
 
   outputs =
     {
+      self,
       nixpkgs,
       ss,
-      ...
     }:
     let
       systems = [
@@ -24,15 +24,17 @@
       mkSlideEnv =
         {
           system,
-          withLatex ? true,
-          autoSetupVscode ? true,
-          vscodeDir ? ".",
+          linkTheme ? true,
+          # Seed colors of the using repository: { <name> = "#RRGGBB"; }.
+          seeds ? { },
         }:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          rawSs = ss.packages.${system}.default;
 
           # Minimal TeX Live for ss math rendering (article + preview + amsmath/amssymb + graphics + xcolor).
+          # The theme sets math with lualatex. preview crops a page to the formula under lualatex
+          # only when luatex85 is installed; without it every formula is a whole sheet of paper.
+          # luatexja and haranoaji set Japanese inside a formula.
           texPkg = pkgs.texliveSmall.withPackages (
             ps: with ps; [
               preview
@@ -40,133 +42,119 @@
               amsfonts
               graphics
               xcolor
+              luatex85
+              luatexja
+              haranoaji
             ]
           );
 
-          # Wrap ss so VS Code LSP/WYSIWYG launched outside `nix develop` still finds pdflatex.
+          # ss runs pdflatex or lualatex from PATH. The wrapper adds TeX Live to the PATH of ss alone, so math
+          # renders however ss is started: from the shell, by an editor, or with `nix run`.
           ssPkg =
-            if withLatex then
-              pkgs.runCommand "ss-with-math-env"
-                {
-                  nativeBuildInputs = [ pkgs.makeWrapper ];
-                  meta.mainProgram = "ss";
-                }
-                ''
-                  mkdir -p "$out/bin"
-                  makeWrapper "${rawSs}/bin/ss" "$out/bin/ss" \
-                    --prefix PATH : "${pkgs.lib.makeBinPath [ texPkg ]}"
-                ''
+            pkgs.runCommand "ss-with-math-env"
+              {
+                nativeBuildInputs = [ pkgs.makeWrapper ];
+                meta.mainProgram = "ss";
+              }
+              ''
+                mkdir -p "$out/bin"
+                makeWrapper "${ss.packages.${system}.default}/bin/ss" "$out/bin/ss" \
+                  --prefix PATH : "${pkgs.lib.makeBinPath [ texPkg ]}"
+              '';
+
+          # The theme as decks import it. The palettes of `seeds` are generated here, not in the
+          # using repository, so that they always have the roles this version of the theme reads.
+          # lib.ss re-exports a name only when it imports that name explicitly, so the copy of
+          # lib.ss gets an import line that names the seeds: a deck then writes `m3::<seed>`.
+          themeDir =
+            if seeds == { } then
+              "${self}/src"
             else
-              rawSs;
+              pkgs.runCommand "ss-theme" { } ''
+                cp -r ${./src} "$out"
+                chmod -R u+w "$out"
+                cp ${mkPalettes { inherit system seeds; }} "$out/seeds.ss"
 
-          # Configure workspace VS Code files:
-          # - .vscode/settings.json: pin ss.cli.path to the wrapped Nix binary (avoiding Linux iproute2 `ss` collision)
-          #   and associate *.ss with ss-slide.
-          # - .vscode/extensions.json: ensure `abap34.ss-language-support` is listed in recommendations.
-          setupVscode = pkgs.writeShellApplication {
-            name = "ss-setup-vscode";
-            runtimeInputs = [ pkgs.jq ];
-            text = ''
-              target_dir="''${1:-.}"
-              mkdir -p "$target_dir/.vscode"
-              ss_bin="${ssPkg}/bin/ss"
-              settings_file="$target_dir/.vscode/settings.json"
-              if [ -f "$settings_file" ]; then
-                tmp="$(mktemp)"
-                jq --arg bin "$ss_bin" '
-                  .["ss.cli.path"] = $bin
-                  | .["files.associations"] = ((.["files.associations"] // {}) + {"*.ss": "ss-slide"})
-                ' "$settings_file" > "$tmp"
-                mv "$tmp" "$settings_file"
-              else
-                jq -n --arg bin "$ss_bin" '{
-                  "ss.cli.path": $bin,
-                  "files.associations": { "*.ss": "ss-slide" }
-                }' > "$settings_file"
-              fi
+                # When two imports of lib.ss select the same name, ss keeps one without an error.
+                for name in ${pkgs.lib.escapeShellArgs (builtins.attrNames seeds)}; do
+                  if grep -v '^ *;;' "$out/lib.ss" | grep -qE "(^|[^A-Za-z0-9_])$name([^A-Za-z0-9_!]|$)"; then
+                    echo "seeds: the theme already defines \"$name\". Choose another name." >&2
+                    exit 1
+                  fi
+                done
+                {
+                  echo 'import "./seeds" as { ${builtins.concatStringsSep ", " (builtins.attrNames seeds)} }'
+                  cat ${./src/lib.ss}
+                } > "$out/lib.ss"
+              '';
 
-              ext_file="$target_dir/.vscode/extensions.json"
-              if [ -f "$ext_file" ]; then
-                tmp="$(mktemp)"
-                jq '
-                  .recommendations = ((.recommendations // []) + ["abap34.ss-language-support"] | unique)
-                ' "$ext_file" > "$tmp"
-                mv "$tmp" "$ext_file"
-              else
-                jq -n '{
-                  "recommendations": [
-                    "abap34.ss-language-support"
-                  ]
-                }' > "$ext_file"
-              fi
-
-              echo "Updated $settings_file (ss.cli.path=$ss_bin) and $ext_file"
-            '';
-          };
-
-          installExtension = pkgs.writeShellApplication {
-            name = "ss-install-vscode-ext";
-            text = ''
-              if command -v code >/dev/null 2>&1; then
-                code --install-extension abap34.ss-language-support
-              else
-                echo "VS Code CLI (code) not found on PATH; install 'abap34.ss-language-support' from the Extensions view." >&2
-              fi
-            '';
-          };
-
-          vscodeDirArg = pkgs.lib.escapeShellArg vscodeDir;
-
-          packages =
-            [
-              ssPkg
-              setupVscode
-              installExtension
-              pkgs.poppler-utils
-            ]
-            ++ pkgs.lib.optional withLatex texPkg;
-
-          shellHook = ''
-            export PATH="${ssPkg}/bin:$PATH"
-            ${pkgs.lib.optionalString autoSetupVscode ''
-              if [ -w ${vscodeDirArg} ] && { [ -f ${vscodeDirArg}/flake.nix ] || [ -f ${vscodeDirArg}/ss.toml ] || [ -d ${vscodeDirArg}/.git ]; }; then
-                ss-setup-vscode ${vscodeDirArg} >/dev/null
-              fi
-            ''}
+          # ss imports a module by its path relative to the deck, so the theme must sit next to each
+          # deck: link .ss-theme -> the theme beside every ss.toml below the flake root.
+          linkThemeHook = ''
+            if [ -f flake.nix ]; then
+              ${pkgs.findutils}/bin/find . -maxdepth 4 \( -name '.?*' -o -name node_modules \) -prune \
+                -o -name ss.toml -printf '%h\0' \
+                | ${pkgs.findutils}/bin/xargs -0 -r -I{} ln -sfn "${themeDir}" "{}/.ss-theme"
+            fi
           '';
         in
         {
-          inherit
-            pkgs
-            packages
-            shellHook
-            rawSs
-            ssPkg
-            texPkg
-            setupVscode
-            installExtension
-            ;
-          ss = ssPkg;
-          tex = texPkg;
+          inherit pkgs ssPkg;
+          packages = [ ssPkg ];
+          shellHook = pkgs.lib.optionalString linkTheme linkThemeHook;
         };
+
+      # The seeds of src/palettes.ss. A seed added here must also be named in src/lib.ss.
+      builtinSeeds = {
+        terracotta = "#B85032";
+        green = "#2E7D32";
+        teal = "#007F73";
+        blue = "#315DA8";
+        violet = "#7B4BA2";
+      };
+
+      # An ss module with one ColorFamily per seed: `seeds` maps a name to "#RRGGBB".
+      mkPalettes =
+        { system, seeds }:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+
+          # Workaround: 0.4.0, the latest release, has relative imports without ".js", which the
+          # ESM loader of Node.js rejects. The cause is in the published package, so the
+          # extension is added to the unpacked copy.
+          mcu =
+            pkgs.runCommand "material-color-utilities-0.4.0"
+              {
+                src = pkgs.fetchurl {
+                  url = "https://registry.npmjs.org/@material/material-color-utilities/-/material-color-utilities-0.4.0.tgz";
+                  hash = "sha512-dlq6VExJReb8dhjj3a/yTigr3ncNwoFmL5Iy2ENtbDX03EmNeOEdZ+vsaGrj7RTuO+mB7L58II4LCsl4NpM8uw==";
+                };
+              }
+              ''
+                mkdir "$out"
+                tar -xzf "$src" -C "$out" --strip-components=1
+                find "$out" -name '*.js' -exec \
+                  sed -E -i "/from '\.[^']*\.js'/! s/from '(\.[^']*)'/from '\1.js'/" {} +
+              '';
+        in
+        pkgs.runCommand "palettes.ss" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
+          mkdir -p node_modules/@material
+          ln -s ${mcu} node_modules/@material/material-color-utilities
+          cp ${./scripts/generate-palettes.mjs} generate-palettes.mjs
+          node generate-palettes.mjs ${
+            pkgs.lib.escapeShellArgs (pkgs.lib.mapAttrsToList (name: hex: "${name}=${hex}") seeds)
+          } > "$out"
+        '';
 
       mkSlideShell =
         {
           system,
           extraPackages ? [ ],
-          withLatex ? true,
-          autoSetupVscode ? true,
-          vscodeDir ? ".",
+          linkTheme ? true,
+          seeds ? { },
         }:
         let
-          env = mkSlideEnv {
-            inherit
-              system
-              withLatex
-              autoSetupVscode
-              vscodeDir
-              ;
-          };
+          env = mkSlideEnv { inherit system linkTheme seeds; };
         in
         env.pkgs.mkShell {
           packages = env.packages ++ extraPackages;
@@ -178,34 +166,31 @@
         inherit mkSlideEnv mkSlideShell;
       };
 
-      packages = forAllSystems (
-        system:
-        let
-          env = mkSlideEnv { inherit system; };
-        in
-        {
-          default = env.ssPkg;
-          ss = env.ssPkg;
-          ss-unwrapped = env.rawSs;
-          tex = env.texPkg;
-          setup-vscode = env.setupVscode;
-          install-vscode-ext = env.installExtension;
-        }
-      );
-
-      devShells = forAllSystems (system: {
-        default = mkSlideShell { inherit system; };
-        no-latex = mkSlideShell {
+      packages = forAllSystems (system: {
+        default = (mkSlideEnv { inherit system; }).ssPkg;
+        # src/palettes.ss as it is generated. The file is committed, because decks import the theme
+        # from the source tree; `checks.palettes` fails when the two differ.
+        palettes = mkPalettes {
           inherit system;
-          withLatex = false;
+          seeds = builtinSeeds;
         };
       });
 
-      templates = {
-        default = {
-          path = ./templates/default;
-          description = "Minimal ss slide deck powered by ss-template";
+      checks = forAllSystems (system: {
+        palettes = nixpkgs.legacyPackages.${system}.runCommand "palettes-up-to-date" { } ''
+          diff ${self.packages.${system}.palettes} ${./src/palettes.ss}
+          touch "$out"
+        '';
+      });
+
+      devShells = forAllSystems (system: {
+        # The decks of this repository reach the theme at ./src themselves, so nothing is linked.
+        # poppler-utils provides pdftoppm for scripts/build-gallery.mjs.
+        default = mkSlideShell {
+          inherit system;
+          linkTheme = false;
+          extraPackages = [ nixpkgs.legacyPackages.${system}.poppler-utils ];
         };
-      };
+      });
     };
 }
